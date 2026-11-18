@@ -329,3 +329,49 @@ variables, purges, kickstarts bluetoothd, verifies, retries once, 300 s
 cooldown. Two automatic recoveries observed in one evening.
 
 See `docs/bluetoothd-Code-Page-Corruption.md`.
+
+### 2026-11-18 - btpurge-watch v4: stop fighting the boot sequence
+
+The v3 watchdog was itself causing part of the boot-time Bluetooth delay.
+
+It ran with `RunAtLoad`, called `system_profiler` immediately, and at ~6 s after
+boot the controller legitimately reads `state=attrib_off fw=v0 c0 addr=NULL`
+because `bluetoothd` has not finished bringing the transport up. v3 classified
+that as "unhealthy" and immediately did `nvram reset + purge + kickstart -k`,
+killing `bluetoothd` mid-initialisation.
+
+Evidence from `/var/log/btpurge-history.log`:
+
+```
+2026-11-14 23:39:48 unhealthy state= fw= addr= crashes15m=0 ->nvram+purge+kickstart
+2026-11-17 03:03:39 unhealthy state=attrib_off fw=v0 c0 addr=NULL crashes15m=0 ->nvram+purge+kickstart
+```
+
+Both were startup races (the second is 6 s after `boot = 2026-11-17 03:03:33`;
+`bluetoothd` was then restarted and has run since 03:03:41).
+
+v4 changes:
+
+* **Boot grace** - never act during the first 150 s of uptime; log state changes
+  as `boot-observe` so we can tell whether the controller comes up on its own.
+* **Debounce** - require 2 consecutive unhealthy samples before repairing.
+* **Unknown is not unhealthy** - an empty/unparseable `system_profiler` result
+  never triggers a repair.
+* **NVRAM first, daemon second** - rewrite NVRAM, wait 8 s, and only
+  `kickstart` if that did not help (a kickstart drops every live link).
+* **Log the NVRAM flag** - `nvram_failed=yes|no` distinguishes "macOS pinned the
+  dongle as failed" from "controller really did not come up".
+
+Verification of the fix meanwhile (2026-11-18, 38 h of uptime):
+
+| check | result |
+|---|---|
+| `bluetoothd` crash reports since 2026-11-14 23:23 | **0** |
+| real `apfs_announce_hash_mismatch` (3 d, `process != "log"`) | **0** |
+| real `USB Device Reset` (3 d, `process != "log"`) | **0** |
+| `/usr/sbin/bluetoothd` flags | `restricted` (not compressed) |
+| `bluetoothd` process | pid 433, up since 2026-11-17 03:03:41 |
+
+Note: `log show --predicate 'eventMessage CONTAINS "..."'` matches its own
+command line, so those predicates report phantom hits. Always add
+`process != "log"` when grepping for a string you type on the command line.
