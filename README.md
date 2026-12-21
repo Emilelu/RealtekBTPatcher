@@ -1,39 +1,36 @@
 # RealtekBTPatcher
 
-A Lilu plugin that fixes **BLE HID keyboards that connect but never finish pairing**
-on third-party **Realtek RTL8821CE** Bluetooth controllers under **macOS Tahoe (26.x)**.
+A Lilu plugin for **Realtek RTL8821CE** Bluetooth controllers on **macOS Tahoe (26.x)**.
+It fixes the `LE_READY_WAIT_FOR_LENGTH` BLE HID pairing stall and (since 2.6.2) the
+Bluetooth power-off / toggle hang caused by a missing `LE Connection Complete` after
+`LE Create Connection Cancel`.
 
-Verified on real hardware: HP 15s-dy0xxx / Intel i7-8565U / RTL8821CE (USB `0BDA:B00A`) / macOS 26.7.2.
+Current release: **v2.6.2** (2026-12-21). Release asset `RealtekBTPatcher-v2.6.2.zip`; binary SHA-256 `100a7cd5604c4b44b9224305ff4107ec300c5de807443c720af544ffc55c77c1` (52272 bytes, `VersionInfo: REL-262-2026-12-21`).
+Verified hardware: HP 15s-dy0xxx / Intel i7-8565U / RTL8821CE (USB `0BDA:B00A`).
+Current test system: macOS Tahoe **26.7.3** (Darwin 25.6.0, build `25G342`), Lilu 1.7.3.
 
-> A Realtek-capable fork of [OpenIntelWireless/IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware)'s `IntelBTPatcher`,
-> extended with the Tahoe `IOUSBHostIOSource::io` hook paths and a single-event injection
-> strategy that does not rely on duplicate HCI events.
+> A Realtek-capable fork of [OpenIntelWireless/IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware)'s
+> `IntelBTPatcher`, extended with the Tahoe `IOUSBHostIOSource::io` hook paths and a
+> single-event injection strategy that does not rely on duplicate HCI events.
 
 ---
 
-## The problem
+## The original problem: `LE_READY_WAIT_FOR_LENGTH`
 
-```
-GattServer device "245E5F78-..." connected for session
-encryptionStatusChangedCb handle:0x... status=4803 isPairing=0        <- normal, NOT the root cause
-TS_LE_EncryptionCompleteCb completed with error STATUS 4803
-Remote Features: 3D 00 00 00 00 00 00 00 ... ready: wait-for-features, PHYReady:no
-Le topology - {... ready-state: LE_READY_WAIT_FOR_LENGTH, enc-state: OFF}
-LE Link disconnected ... reason 722 encryptionPending 0
-Will not retry
-```
+`bluetoothd` waits for an `LE Data Length Change` (`LE Meta subevent 0x07`) that the
+RTL8821CE never emits. `ready-state` stays at `LE_READY_WAIT_FOR_LENGTH`; SMP pairing never
+starts and the link drops with `reason 722`.
 
-`bluetoothd` waits for two LE Meta events that this controller never emits:
+The fix appends one synthetic `LE Data Length Change` (13 bytes) after the first real
+`LE Read Remote Features Complete` (`LE Meta subevent 0x04`) in the same transfer.
+The connection handle is copied from that event; the values are the spec minimum
+(27 octets / 328 us, TX and RX).
 
-| Event | Subevent |
-|---|---|
-| `LE PHY Update Complete` | `0x0C` |
-| `LE Data Length Change` | `0x07` |
+**Do not inject `LE PHY Update Complete` (0x0C) on macOS 26.7.3.** It makes the RTL8821CE
+re-run PHY negotiation and soft-reset the whole Bluetooth stack. `IBTP_EMIT_PHY` is 0 in
+all release builds. (Before 26.7.3 the two-event variant was used; that is history.)
 
-The link therefore never reaches `LE_READY_IDLE`, SMP pairing never starts, no passkey prompt
-appears, and the keyboard never binds.
-
-### Ruled out by measurement
+### Ruled out by measurement (2026-11-10)
 
 - `STATUS 4803` / `isPairing=0` — also present in successful pairing logs on other controllers
 - RPA / LL Privacy — the keyboard advertises a **static random** address (`0xD3…`, top bits `11`)
@@ -42,84 +39,91 @@ appears, and the keyboard never binds.
 
 ---
 
+## 2.6.2: the Bluetooth power-off / toggle hang
+
+Symptom (reproduced 2026-12-21 18:10:51–18:11:22, macOS 26.7.3 build 25G342):
+after a paired LE keyboard disconnects (reason 719) `bluetoothd`'s `LeConnectionManager`
+stays in `Connecting(1)` for hours. Turning Bluetooth off then blocks in
+`LeConnectionManager::stackWillStop`:
+
+```
+Trying to cancel all pending connections (1)   -> connectionCancelCb ... OI_OK
+Pending connection(s) canceled successfully    -> state Cancelled(3)
+5 s later: "Timed out while cancelling all pending connections"
+           "Bluetooth error - restarting { build=release, reason=141, context=\"\" }" -> exit(1)
+```
+
+The daemon then restarts repeatedly until the user toggles the radio again
+(observed PID 49518 → 49538 → 49550 over 18:10:56–18:11:18, recovered at 18:11:21.875
+`SetPowerState: PoweredOn`, `LE_READY_IDLE` at 18:11:23.407).
+The normal cancel path earlier the same boot always had a following
+`Outgoing LE Connection complete ... status 702` line which moved `Cancelled(3)` → `Idle(0)`.
+That event is missing only in the 18:10:51 path.
+
+**2.6.2 fix:** on the `LE Create Connection Cancel` Command Complete (`0x0E` / opcode
+`0x200E` / status 0), append a synthetic `LE Connection Complete`
+(`3E 13 01 02 00 00 00 00 …`, status `0x02` = Unknown Connection Identifier, handle 0)
+to the same transfer. `bluetoothd` can then leave `Cancelled(3)` and `stackWillStop`
+returns normally instead of timing out. Only active with `-ibtpwrap`.
+New IORegistry counter: `IBTPCancelComplete`.
+
+Also in 2.6.2:
+- the per-connection `remoteReadSCount` gate is disarmed on a new LE Create Connection /
+  Cancel, on HCI Disconnection Complete and on LE Connection Complete (stale gate no
+  longer wraps every later completion);
+- `rewriteHciEvent`'s buffer bound includes the optional 8-byte PHY event.
+- Full evidence and reproduction: [docs/Bluetooth-Power-Off-Hang-2026-12-21.md](docs/Bluetooth-Power-Off-Hang-2026-12-21.md).
+
+---
+
 ## How it works
 
 1. Hooks **`IOUSBHostDevice::deviceRequest`** (HCI command path).
-2. Hooks **all three `IOUSBHostIOSource::io` overloads** — mandatory on Tahoe, where pipe/stream
-   I/O tail-jumps into `IOSource::io` instead of `IOUSBHostPipe::io`:
+2. Hooks **all three `IOUSBHostIOSource::io` overloads** — mandatory on Tahoe:
    ```
    __ZN17IOUSBHostIOSource2ioEP18IOMemoryDescriptorjP19IOUSBHostCompletionj
    __ZN17IOUSBHostIOSource2ioEP18IOMemoryDescriptorjRjj
    __ZN17IOUSBHostIOSource2ioEP18IOMemoryDescriptorjP26IOUSBHostBundledCompletionj
    ```
-3. Hooks `IOUSBHostPipe::init` / `initWithDescriptors` to capture the interrupt-IN pipe
-   (vendor filter: Realtek `0x0BDA`, Intel `0x8087`).
-4. On the **first real `LE Read Remote Features Complete` (`0x04`)**, appends two synthetic
-   events into the same transfer:
-   ```
-   LE PHY Update Complete : 3E 06 0C 00 <h_lo> <h_hi> 02 02                    (8 bytes)
-   LE Data Length Change  : 3E 0B 07 <h_lo> <h_hi> 1B 00 48 01 1B 00 48 01     (13 bytes)
-   ```
-   Handle taken from the real event (`data[2]` = lo, `data[3]` = hi).
-5. Fallback: clears the **LE Data Packet Length Extension** bit (bit 5) of
-   `LE Read Local Supported Features`, so `bluetoothd` may skip the length gate entirely.
-
-Unlike the Intel-only #514 patch, this does **not** require duplicate `0x04` events —
-Realtek returns exactly one.
+3. Hooks `IOUSBHostPipe::initWithDescriptorsAndOwners` (both descriptor variants) to
+   capture the interrupt-IN pipe (vendor filter Realtek `0x0BDA`, Intel `0x8087`).
+4. On the first real `LE Read Remote Features Complete` (0x04), appends one 13-byte
+   `LE Data Length Change` to that transfer (handle from the real event's data[2..3]).
+5. On the LE Create Connection Cancel Command Complete (2.6.2), appends the missing
+   `LE Connection Complete` status 0x02 for `stackWillStop`.
+6. Always: clears the LE Data Packet Length Extension bit (bit 5) in the
+   `LE Read Local Supported Features` Command Complete — this is not gated by `-ibtpwrap`.
 
 ---
 
-## Verified result
+## Boot arguments
 
-```
-IBTPRouteErr     = dev=0 async=0 iosC=0 iosR=0 iosB=0 initCfg=0 initPipe=0   (all routes OK)
-IBTPPipeCaptured = Y
-IBTPIOSourceHits = 1374
-IBTPReqLRF       = 1
-IBTPInjected     = 1
-IBTPHandle       = 0x0010
-IBTPWrapEnabled  = Y
-
-Remote Features ... ready: wait-for-features, PHYReady:no
-Data Length Changed for central lmhandle 00000010: Tx [27 -> 27, 328], Rx [27 -> 27, 328],
-                    ready-state: wait-for-length, phy-ready 1
-ready-state: LE_READY_IDLE
-Accepting pairing request from device "245E5F78-..."
-smpPairingCompleted address=Random D3:0B:... status=0
-```
-
-The BLE keyboard pairs and works.
-
----
-
-## Safety switch
-
-All event rewriting is gated behind the **`-ibtpwrap`** boot argument.
-
-| Mode | Behaviour |
+| Argument | Meaning |
 |---|---|
-| default (no arg) | installs hooks, publishes counters, **does not touch any buffer** — identical to not having the kext |
-| `-ibtpwrap` | enables PHY / Data-Length event injection |
+| `-ibtpwrap` | enables event rewriting (LE Data Length Change injection + 2.6.2 cancel-complete repair) |
+| `-ibtpguard` | optional: keep rewrites disarmed for the first 60 s (diagnostic only; measured not to help) |
+| `-ibtcompatdbg` | debug logging |
+| `-ibtcompatbeta` | allow beta macOS |
+| `-ibtcompatoff` | disable the plugin entirely |
 
-Other boot args: `-ibtcompatoff` (disable plugin), `-ibtcompatdbg`, `-ibtcompatbeta`.
+Without `-ibtpwrap` the kext only installs hooks, publishes counters and does the
+unconditional EDL-bit clear above; it appends no HCI events.
 
 ---
 
-## Observability
-
-Lilu-plugin `IOLog`/`SYSLOG` output is unreliable on macOS 26, so every diagnostic is
-published as an **IORegistry property** on the Bluetooth USB device:
+## Observability (IORegistry properties on the Bluetooth USB device)
 
 | Property | Meaning |
 |---|---|
-| `IBTPRouteErr` | `routeMultiple` error code per symbol (0 = OK) |
-| `IBTPPipeCaptured` / `IBTPPipeAddr` | interrupt pipe captured, kernel address |
+| `IBTPRouteErr` | `routeMultiple` error per symbol (0 = OK): `dev=0 async=0 iosC=0 iosR=0 iosB=0 initCfg=0 initPipe=0` |
+| `IBTPPipeCaptured` / `IBTPPipeAddr` | interrupt pipe captured / its kernel address |
 | `IBTPIOSourceHits` | hits on the three `IOSource::io` hooks |
-| `IBTPWrapEnabled` | `Y` when `-ibtpwrap` is active |
+| `IBTPWrapEnabled` / `IBTPArmed` / `IBTPUptimeMs` | `-ibtpwrap` state, guard state and uptime |
 | `IBTPReqLRF` | `LE Read Remote Features` commands seen |
-| `IBTPInjected` | synthetic event batches appended |
-| `IBTPHandle` | connection handle used for the last injection |
-| `IBTPEDLClear` | times the EDL bit was cleared |
+| `IBTPInjected` | synthetic LE Data Length Change batches appended |
+| `IBTPHandle` | handle used for the last injection |
+| `IBTPEDLClear` | EDL bit clears |
+| `IBTPCancelComplete` | synthetic LE Connection Complete for stackWillStop (2.6.2) |
 
 ```bash
 ioreg -lw0 | grep -oE '"IBTP[A-Za-z]+" = <[^>]*>'
@@ -129,21 +133,21 @@ ioreg -lw0 | grep -oE '"IBTP[A-Za-z]+" = <[^>]*>'
 
 ## Install
 
-1. `Kernel → Add`: add `RealtekBTPatcher.kext` after Lilu (Enabled).
+1. `Kernel → Add`: `IntelBTPatcher.kext` after Lilu (Enabled).
 2. `boot-args`: add `-ibtpwrap`.
 3. Reboot.
+4. Upgrade from 2.6.1: replace the bundle with the `v2.6.2` asset (the bundle name
+   and bundle id are unchanged: `IntelBTPatcher.kext`, `com.zxystd.IntelBTPatcher`).
 
 Works alongside `RealtekBluetoothFirmware.kext` (firmware upload) and `BlueToolFixup.kext`.
 
-**Requirements:** macOS Tahoe (26.x); Lilu 1.7.x.
+**Requirements:** macOS Tahoe (26.x), Lilu 1.7.x.
 
 ---
 
 ## Building without Xcode
 
-GitHub macOS runners can sit in the queue for a long time, and a Command Line Tools
-install has no `xcodebuild`. `scripts/build-local.sh` reproduces the kext with plain
-`clang++` + [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) + Lilu headers:
+`scripts/build-local.sh` builds with plain clang++ + MacKernelSDK + Lilu headers:
 
 ```sh
 btbuild/
@@ -151,65 +155,32 @@ btbuild/
   Lilu/                # git clone https://github.com/acidanthera/Lilu
   RealtekBTPatcher/    # this repo
 
-cd RealtekBTPatcher && ./scripts/build-local.sh 2.6.0
+cd RealtekBTPatcher && ./scripts/build-local.sh 2.6.2
 # -> out/IntelBTPatcher.kext
 ```
 
-Two things the script has to work around, both worth knowing if you build by hand:
-
-- **`TARGET_OS_OSX` must be 0.** MacKernelSDK ships Apple's `TargetConditionals.h`, which
-  reports `TARGET_OS_OSX == 1` on macOS. `IOKit/usb/IOUSBHostPipe.h:129` and
-  `IOKit/usb/IOUSBHostDevice.h:222` use that macro to *also* pull in the DriverKit variants
-  of the same classes, so a raw clang build dies with `redefinition of 'IOUSBHostPipe'`,
-  `redefinition of 'IOUSBHostDevice'` and `unknown type name 'IOUSBHostPipe_Methods'`.
-  The script shadows the header with a copy whose macOS branch is flipped (this is what the
-  Xcode KEXT product type effectively does implicitly).
-- **`-D` flags must not contain a space.** `-D MODULE_VERSION=2.6.0` as a single argv entry
-  makes the version silently vanish; use `-DMODULE_VERSION=2.6.0`.
-
-The `VersionInfo` ioreg property is the fastest way to confirm what you actually built —
-it reads `REL-<maj><min><patch>-<build date>`, e.g. `REL-260-2026-11-13` for 2.6.0.
-A `DBG-` prefix means `DEBUG` was defined.
+`VersionInfo` in ioreg reads `REL-262-2026-12-21` for this release (a `DBG-` prefix means DEBUG).
 
 ---
+
+## Documentation
+
+- [docs/Bluetooth-Power-Off-Hang-2026-12-21.md](docs/Bluetooth-Power-Off-Hang-2026-12-21.md) — 2.6.2 evidence (log lines) and fix.
+- [docs/Bluetooth-Boot-Race-2026-11-13.md](docs/Bluetooth-Boot-Race-2026-11-13.md) — boot/wake reconnect investigation (historic; see its 2026-12-21 correction).
+- [docs/bluetoothd-Code-Page-Corruption.md](docs/bluetoothd-Code-Page-Corruption.md) — `-btlfxa2dpcheck` page-patch explanation.
+- [CHANGES.md](CHANGES.md) — full change log.
 
 ## Credits
 
-This work builds directly on the following projects and analyses. Many thanks to their authors.
-
-### Forked / based on
-- **[OpenIntelWireless/IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware)** — original `IntelBTPatcher` by **zxystd**; source of the `IOUSBHostDevice::deviceRequest` / `IOUSBHostPipe` hook structure.
-- **[if-lensman/Hackintosh-MacPro7-1-EFI](https://github.com/if-lensman/Hackintosh-MacPro7-1-EFI)** — Tahoe `IOUSBHostIOSource::io` routing (`newIOSourceIOCompletion` / `Rjj` / `Bundled`) and the `_iosSourceCompletionRouted` de-duplication idea.
-
-### Root-cause analysis of the `LE_READY_WAIT_FOR_LENGTH` stall
-- **[OpenIntelWireless/IntelBluetoothFirmware #514](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/issues/514)** — original LE PHY / Data Length readiness analysis.
-- **[OpenIntelWireless/IntelBluetoothFirmware PR #515](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/pull/515)** — reference implementation of the three `IOUSBHostIOSource::io` paths.
-- **[OpenIntelWireless/IntelBluetoothFirmware #497](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/issues/497)** — BLE keyboard pairing failures on Tahoe.
-- **[soyeoning94/hackintosh-logitech-k251-bluetooth-pairing-fix](https://github.com/soyeoning94/hackintosh-logitech-k251-bluetooth-pairing-fix)** — proved `status=4803 isPairing=0` also appears in successful pairing logs.
-- **[flxxxxddd/SimpleMtkBtFw](https://github.com/flxxxxddd/SimpleMtkBtFw)** (issue #2 / PR #3) — MT7922 equivalent; source of the `HCI_LE_Set_Data_Length (0x2022)` alternative.
-
-### Realtek Bluetooth support
-- **[thegwchr/RealtekBluetoothFirmware](https://github.com/thegwchr/RealtekBluetoothFirmware)** — Realtek RTL8821C firmware loader used alongside this kext.
-
-### Kernel extension infrastructure
-- **[acidanthera/Lilu](https://github.com/acidanthera/Lilu)** — plugin framework, `KernelPatcher::routeMultiple`, `onKextLoadForce`, `checkKernelArgument`.
-- **[acidanthera/WhateverGreen](https://github.com/acidanthera/WhateverGreen)** — `kern_fb.hpp` / `kern_igfx.cpp`, essential for the Intel framebuffer connector work on the HDMI side.
-- **[acidanthera/BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM)** — `BlueToolFixup`, which makes third-party controllers acceptable to `bluetoothd`.
-
-### Reference data / documentation
-- **[torvalds/linux](https://github.com/torvalds/linux)** — `drivers/bluetooth/btrtl.c`, `include/net/bluetooth/hci.h` (LE feature bits, vendor config), `drivers/gpu/drm/i915/display/*` (VBT parsing, HDMI timing).
-- **[intel-gpu-tools](https://gitlab.freedesktop.org/drm/igt-gpu-tools)** — `intel_vbt_decode`, reference for VBT decoding.
-- **[AppleIntelWifi/device-logs](https://github.com/AppleIntelWifi/device-logs)** — public `AppleIntelFramebuffer` logs documenting `[Getonline_info] fIsHDMI=` / `[EDID]` ordering.
-
-### Tooling references
-- **[kfix/ddcctl](https://github.com/kfix/ddcctl)** — `IOFramebufferI2CInterface` / `IOI2CSendRequest` usage.
-- **[watchthelight-labs/WTLLegionBtFix](https://github.com/watchthelight-labs/WTLLegionBtFix)** — `_cs_validate_page`-based `bluetoothd` patching on macOS 26.
-
-If your project should be credited and is missing, please open an issue.
-
----
+- [OpenIntelWireless/IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware) — original `IntelBTPatcher` by zxystd.
+- [if-lensman/Hackintosh-MacPro7-1-EFI](https://github.com/if-lensman/Hackintosh-MacPro7-1-EFI) — Tahoe `IOUSBHostIOSource::io` routing.
+- [OpenIntelWireless/IntelBluetoothFirmware #514](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/issues/514), [PR #515](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/pull/515), [issue #497](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/issues/497) — LE readiness analysis and reference paths.
+- [soyeoning94/hackintosh-logitech-k251-bluetooth-pairing-fix](https://github.com/soyeoning94/hackintosh-logitech-k251-bluetooth-pairing-fix) — successful-pairing log comparison.
+- [flxxxxddd/SimpleMtkBtFw](https://github.com/flxxxxddd/SimpleMtkBtFw) — MT7922 equivalent notes.
+- [thegwchr/RealtekBluetoothFirmware](https://github.com/thegwchr/RealtekBluetoothFirmware) — RTL8821C firmware loader.
+- [acidanthera/Lilu](https://github.com/acidanthera/Lilu), [acidanthera/BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM) — kernel extension infrastructure / BlueToolFixup.
+- [watchthelight-labs/WTLLegionBtFix](https://github.com/watchthelight-labs/WTLLegionBtFix) — macOS 26 bluetoothd patching notes.
 
 ## Disclaimer
 
-Provided as-is, no warranty. Kernel extensions can panic or prevent boot — keep a working EFI
-backup and know how to disable the kext (`-ibtcompatoff`) or boot without it.
+Provided as-is, no warranty. Keep a working EFI backup; disable with `-ibtcompatoff`.

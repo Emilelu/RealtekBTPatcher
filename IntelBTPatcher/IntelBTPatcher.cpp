@@ -28,6 +28,7 @@ static int g_asyncAll = 0;
 static int g_leMetaStage = 0;
 static int g_edlCleared = 0;
 static int g_injected = 0;
+static int g_cancelCompleted = 0;
 static int g_iosSourceHits = 0;
 // Tahoe 26.7.3 workaround: PHY Update Complete injection resets the RTL8821CE.
 #ifndef IBTP_EMIT_PHY
@@ -316,6 +317,8 @@ IOBufferMemoryDescriptor *writeHCIDescriptor = nullptr;
 #define HCI_OP_RESET                    0x0c03
 #define HCI_OP_LE_SET_SCAN_PARAM        0x200B
 #define HCI_OP_LE_SET_SCAN_ENABLE       0x200C
+#define HCI_OP_LE_CREATE_CONNECTION     0x200D
+#define HCI_OP_LE_CREATE_CONNECTION_CANCEL 0x200E
 #define HCI_OP_LE_READ_REMOTE_FEATURES  0x2016
 
 int remoteReadSCount = 0;
@@ -323,6 +326,20 @@ int interceptedAsyncCount = 0;
 static IOUSBHostDevice *g_btDevice = nullptr;
 static int g_lrfSeen = 0;
 static int g_asyncSeen = 0;
+
+// LE Read Remote Features bookkeeping is per connection attempt.  Leaving
+// remoteReadSCount armed after an aborted attempt leaves every later
+// IOUSBHostIOSource::io completion wrapped (and rewriteHciEvent runs on
+// non-HCI buffers), so always disarm it on a new attempt / disconnection /
+// failed connection complete.
+static void resetLeGate(const char *why)
+{
+    if (remoteReadSCount != 0 || g_leMetaStage != 0)
+        IOLog("IntelBTPatcher: [gate] reset remoteReadSCount=%d g_leMetaStage=%d (%s)\n",
+              remoteReadSCount, g_leMetaStage, why ? why : "");
+    remoteReadSCount = 0;
+    g_leMetaStage = 0;
+}
 
 // The captured IOUSBHostDevice is destroyed and rebuilt by the USB stack on
 // system sleep/wake (and on any re-enumeration).  A plain non-retained global
@@ -465,11 +482,17 @@ IOReturn CIntelBTPatcher::newHostDeviceRequest(void *that, IOService *provider, 
         hdrLen = request.wLength - 3;
     }
     if (hdr) {
+        // A new connection attempt starts here.  The previous attempt may
+        // have been cancelled between LE Read Remote Features and its
+        // Complete event; disarm the one-shot gate so stale state never
+        // leaks into this attempt.
+        if (hdr->opcode == HCI_OP_LE_CREATE_CONNECTION ||
+            hdr->opcode == HCI_OP_LE_CREATE_CONNECTION_CANCEL)
+            resetLeGate("LE Create Connection / Cancel");
         // HCI reset, we need to send Random address again
         if (hdr->opcode == HCI_OP_RESET) {
             _randomAddressInit = false;
-            g_leMetaStage = 0;
-            remoteReadSCount = 0;
+            resetLeGate("HCI Reset");
         }
 #if DEBUG
         DBGLOG(DRV_NAME, "[%s] bRequest: 0x%x direction: %s type: %s recipient: %s wValue: 0x%02x wIndex: 0x%02x opcode: 0x%04x len: %d length: %d async: %d", provider->getName(), request.bRequest, requestDirectionNames[(request.bmRequestType & kDeviceRequestDirectionMask) >> kDeviceRequestDirectionPhase], requestRecipientNames[(request.bmRequestType & kDeviceRequestRecipientMask) >> kDeviceRequestRecipientPhase], requestTypeNames[(request.bmRequestType & kDeviceRequestTypeMask) >> kDeviceRequestTypePhase], request.wValue, request.wIndex, hdr->opcode, hdr->len, request.wLength, completion != nullptr);
@@ -486,11 +509,30 @@ IOReturn CIntelBTPatcher::newHostDeviceRequest(void *that, IOService *provider, 
 }
 
 #define HCI_EVT_LE_META                               0x3E
+#define HCI_EVT_DISCONNECTION_COMPLETE                0x05
+#define HCI_EVT_LE_META_CONNECTION_COMPLETE           0x01
 #define HCI_EVT_LE_META_READ_REMOTE_FEATURES_COMPLETE 0x04
 
 // #514: LE Data Length Change (LE Meta subevent 0x07, no status byte -> handle at [3][4]).
 // bluetoothd stalls at LE_READY_WAIT_FOR_LENGTH after PHY until it sees this. 27 octets / 328us tx+rx.
 uint8_t fakeDataLengthChangeEvent[13] = {0x3E, 0x0B, 0x07, 0x00, 0x00, 0x1B, 0x00, 0x48, 0x01, 0x1B, 0x00, 0x48, 0x01};
+
+// macOS 26.7.3 LeConnectionManager::stackWillStop bug: after a successful
+// LE Create Connection Cancel the controller returns its Command Complete
+// (status 0) and connectionCancelCb moves the manager to Cancelled(3), but
+// for a long-idle pending connection no LE Connection Complete (status 0x02)
+// follows.  The state never reaches Idle(0); 5 s later bluetoothd logs
+// "Timed out while cancelling all pending connections" and exits with
+// "Bluetooth error - restarting { reason=141 }" -> restart loop until the
+// user toggles the radio again.  Supply the missing completion event on the
+// same Command Complete transfer (status 0x02 = Unknown Connection
+// Identifier, handle 0 -- exactly what the controller emits in the normal
+// path before the timer runs out).
+uint8_t fakeLeConnectionCompleteEvent[21] = {
+    0x3E, 0x13, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00
+};
 
 // Rewrites one HCI event transfer in place:
 //  - hides LE Data Packet Length Extension (bit5) in the LE Read Local Supported
@@ -505,7 +547,8 @@ static void rewriteHciEvent(IOMemoryDescriptor *dataBuffer, uint32_t &bytesTrans
     uint32_t origLen = bytesTransferred;
     uint32_t fakeLen = (uint32_t)sizeof(fakeDataLengthChangeEvent);
     // Reserve room for the optional appended event; never write past this.
-    uint32_t allocLen = origLen + fakeLen;
+    // IBTP_EMIT_PHY adds an 8-byte LE PHY Update Complete in front of it.
+    uint32_t allocLen = origLen + fakeLen + (IBTP_EMIT_PHY ? 8 : 0);
     void *buffer = IOMalloc(allocLen);
     if (buffer == nullptr)
         return;
@@ -515,6 +558,32 @@ static void rewriteHciEvent(IOMemoryDescriptor *dataBuffer, uint32_t &bytesTrans
         dataBuffer->readBytes(0, buffer, origLen);
         HciEventHdr *hdr = (HciEventHdr *)buffer;
         bool hdrComplete = ((uint32_t)hdr->len + sizeof(HciEventHdr)) <= origLen;
+
+        // Any link teardown ends the per-attempt gate.  Without this a
+        // cancelled attempt leaves remoteReadSCount==1 for hours and every
+        // later interrupt completion goes through the completion wrapper.
+        if (hdrComplete && hdr->evt == HCI_EVT_DISCONNECTION_COMPLETE)
+            resetLeGate("HCI Disconnection Complete");
+        if (hdrComplete && hdr->evt == HCI_EVT_LE_META && hdr->len >= 2 &&
+            hdr->data[0] == HCI_EVT_LE_META_CONNECTION_COMPLETE)
+            resetLeGate("LE Connection Complete");
+
+        // LE Create Connection Cancel -> Command Complete (status 0): add the
+        // missing LE Connection Complete so LeConnectionManager leaves
+        // Cancelled(3) and stackWillStop does not time out (see above).
+        if (wrapArmed() && hdrComplete && hdr->evt == 0x0E && hdr->len >= 4 &&
+            hdr->data[1] == (HCI_OP_LE_CREATE_CONNECTION_CANCEL & 0xFF) &&
+            hdr->data[2] == (HCI_OP_LE_CREATE_CONNECTION_CANCEL >> 8) &&
+            hdr->data[3] == 0x00) {
+            uint32_t cancelLen = (uint32_t)sizeof(fakeLeConnectionCompleteEvent);
+            if (dataBuffer->getLength() >= origLen + cancelLen) {
+                memcpy((uint8_t *)buffer + origLen, fakeLeConnectionCompleteEvent, cancelLen);
+                dataBuffer->writeBytes(0, buffer, origLen + cancelLen);
+                bytesTransferred = origLen + cancelLen;
+                g_cancelCompleted++;
+                publishDeviceInt("IBTPCancelComplete", g_cancelCompleted);
+            }
+        }
 
         // Experimental fix: hide LE Data Packet Length Extension (bit5) from
         // bluetoothd in the LE Read Local Supported Features Command Complete.

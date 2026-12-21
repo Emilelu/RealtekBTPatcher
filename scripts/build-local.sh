@@ -6,7 +6,7 @@
 # Command Line Tools install has no xcodebuild.  This script reproduces the
 # kext locally with clang + MacKernelSDK + Lilu headers.
 #
-#   ./scripts/build-local.sh [VERSION]     # default 2.6.0
+#   ./scripts/build-local.sh [VERSION]     # default 2.6.2
 #
 # Layout it expects (all cloned next to this repo, or set the env vars):
 #   btbuild/
@@ -18,7 +18,7 @@
 #
 set -e
 
-VER=${1:-2.6.0}
+VER=${1:-2.6.2}
 HERE=${0:A:h}
 REPO=${HERE:h}
 ROOT=${IBTP_BUILD_ROOT:-${REPO:h}}

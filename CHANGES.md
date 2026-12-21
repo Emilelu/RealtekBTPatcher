@@ -1,5 +1,27 @@
 # IntelBTPatcher 修改记录（Tahoe IOSource::io + 单事件注入）
 
+## 2.6.2 — 2026-12-21 — 蓝牙开关卡住 / bluetoothd 重启循环
+
+现场（macOS 26.7.3 25G342，HP 15s-dy0xxx/RTL8821CE，`log show --style compact`）：
+
+- 04:37:43 `LE Link disconnected ... reason 719` 后 `LeConnectionManager` 停在 `Connecting(1)` 13.5 小时。
+- 18:10:51.200 `SetPowerState: PoweredOff` → `stackWillStop` → `Trying to cancel all pending connections (1)`；
+  18:10:51.535 `Pending connection(s) canceled successfully` → `Cancelled(3)`，但紧随正常路径的
+  `Outgoing LE Connection complete ... status 702` 没有出现；
+  18:10:56.538 `Timed out while cancelling all pending connections` → `Bluetooth error - restarting reason=141` → exit(1)。
+- `bluetoothd` 49518 → 49538 → 49550 连续重启（18:10:56–18:11:18）；18:11:21.875 `SetPowerState: PoweredOn` → 18:11:23.407 `LE_READY_IDLE` 才恢复。
+- 同一 boot 的 5 次正常 cancel（04:27:57 / 04:31:05 / 04:33:27 / 04:34:20 / 04:37:49）都有 `status 702` 那一行 → 18:10:51 缺它。
+
+`rewriteHciEvent()`：在 `LE Create Connection Cancel` 的 Command Complete（0x0E / opcode 0x200E / status 0）
+后追加 21 字节合成 `LE Connection Complete`（`3E 13 01 02 00 ...`，status 0x02、handle 0）→
+`bluetoothd` 的 `LeConnectionManager` 可由 `Cancelled(3)` 回到 `Idle(0)`，`stackWillStop` 不再超时。
+受 `-ibtpwrap` 门控；新增 `IBTPCancelComplete` 计数。
+
+同时加固：新增 `resetLeGate()`，在 LE Create Connection／Cancel、HCI Disconnection Complete、
+LE Connection Complete 时清 `remoteReadSCount` / `g_leMetaStage`；`allocLen` 计入可选 8 字节 PHY 事件。
+详见 docs/Bluetooth-Power-Off-Hang-2026-12-21.md（英译 docs/en/）。
+
+
 ### 2.6.1 - boot-time controller race is not ours
 
 Two hypotheses for "the keyboard only reconnects after toggling Bluetooth once"

@@ -1,5 +1,12 @@
 # 蓝牙键盘开机/唤醒后不自动连接 —— 排查记录（2026-11-13）
 
+> **2026-12-21 更正**：本文只记录了“开机后键盘不自动回连”的调查，其“不是 Mac 端 bug”
+> 只适用于该场景，**不是全部偶发问题的结论**。2026-12-21 已在同一台机器上找到并修复另一条
+> 独立的 bluetoothd 状态机 bug（`LeConnectionManager::stackWillStop` 缺 `LE Connection
+> Complete` → 5 s 超时 → `Bluetooth error - restarting reason=141` → 重启循环 → “开关
+> 卡住要重开几次”）。见 [Bluetooth-Power-Off-Hang-2026-12-21.md](./Bluetooth-Power-Off-Hang-2026-12-21.md)；
+> 2.6.2 的修复见该文 §3。
+
 环境：HP 15s-dy0xxx 黑苹果 / macOS Tahoe 26.7.3 / Darwin 25.6.0 / Realtek RTL8821CE `0BDA:B00A`（固件 v61592 c30136）/ IntelBTPatcher 2.6.1。
 
 ## 1. 现象
