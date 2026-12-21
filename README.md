@@ -13,6 +13,8 @@ Current test system: macOS Tahoe **26.7.3** (Darwin 25.6.0, build `25G342`), Lil
 > `IntelBTPatcher`, extended with the Tahoe `IOUSBHostIOSource::io` hook paths and a
 > single-event injection strategy that does not rely on duplicate HCI events.
 
+Upstream baseline: [OpenIntelWireless/IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware) master `a414375` (2026-01-15, "bump support version to Tahoe"), including its Sequoia/Tahoe compatibility changes and firmware set.
+
 ---
 
 ## The original problem: `LE_READY_WAIT_FOR_LENGTH`
